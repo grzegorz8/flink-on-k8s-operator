@@ -67,6 +67,14 @@ const (
 	submitFailedJobOnApplicationErrorKey = "execution.submit-failed-job-on-application-error"
 	// How long a JobManager Deployment may take to recover a lost job before the job is cleaned up as failed.
 	lostJobRecoveryTimeout = 10 * time.Minute
+
+	haClusterIDKey                  = "high-availability.cluster-id"
+	jobResultStorePathKey           = "job-result-store.storage-path"
+	jobResultStoreDeleteOnCommitKey = "job-result-store.delete-on-commit"
+	appResultStorePathKey           = "application-result-store.storage-path"
+	appResultStoreDeleteOnCommitKey = "application-result-store.delete-on-commit"
+	// Flink's default high-availability.cluster-id is "/default"; Flink's Path collapses the double slash.
+	defaultHAClusterID = "default"
 )
 
 var (
@@ -186,6 +194,7 @@ func newJobManagerContainer(flinkCluster *v1beta1.FlinkCluster) *corev1.Containe
 		if parallelism, err := calJobParallelism(flinkCluster); err == nil {
 			args = append(args, fmt.Sprintf("-Dparallelism.default=%d", parallelism))
 		}
+		args = append(args, resultStoreArgs(flinkCluster)...)
 
 		var fromSavepoint = convertFromSavepoint(jobSpec, status.Components.Job, &status.Revision)
 		if fromSavepoint != nil {
@@ -223,6 +232,59 @@ var minApplicationJarsFlinkVersion = version.Must(version.NewVersion("1.19.0"))
 func supportsApplicationModeJars(flinkVersion string) bool {
 	appVersion, err := version.NewVersion(flinkVersion)
 	return err == nil && appVersion.GreaterThanOrEqual(minApplicationJarsFlinkVersion)
+}
+
+var minApplicationResultStoreFlinkVersion = version.Must(version.NewVersion("2.3.0"))
+
+// resultStoreArgs returns Flink dynamic properties that give the JobManager Deployment of each
+// revision its own job (and application) result store. Results kept by an earlier deployment
+// would otherwise make Flink skip the job of a new revision, because the job ID is reused.
+// Results are kept after cleanup so that a JobManager restart never re-runs a finished job.
+func resultStoreArgs(cluster *v1beta1.FlinkCluster) []string {
+	if !isJobManagerDeployment(cluster) || !cluster.IsHighAvailabilityEnabled() {
+		return nil
+	}
+	suffix := resultStoreSuffix(cluster)
+	if suffix == "" {
+		return nil
+	}
+	props := cluster.Spec.FlinkProperties
+	storageDir := strings.TrimRight(cluster.GetHAStorageDir(), "/")
+	haClusterID := strings.Trim(props[haClusterIDKey], "/")
+	if haClusterID == "" {
+		haClusterID = defaultHAClusterID
+	}
+
+	var args []string
+	addUnlessSet := func(key, value string) {
+		if _, ok := props[key]; !ok {
+			args = append(args, fmt.Sprintf("-D%s=%s", key, value))
+		}
+	}
+	addUnlessSet(jobResultStorePathKey, fmt.Sprintf("%s/job-result-store/%s/%s", storageDir, haClusterID, suffix))
+	addUnlessSet(jobResultStoreDeleteOnCommitKey, "false")
+	if supportsApplicationResultStore(cluster.Spec.FlinkVersion) {
+		addUnlessSet(appResultStorePathKey, fmt.Sprintf("%s/application-result-store/%s/%s", storageDir, haClusterID, suffix))
+		addUnlessSet(appResultStoreDeleteOnCommitKey, "false")
+	}
+	return args
+}
+
+// resultStoreSuffix returns "<uid>/<hash>-<n>", e.g. "0b6f2c1e-5d0a-4c8e-9f3b-2a7d4e6c8b10/7ccc84f7b6-1".
+// The UID separates recreated FlinkClusters, whose revisions start again at 1 with the same job ID.
+// The revision separates updates, including rollbacks to an earlier spec, which keep the hash but
+// get a new revision number.
+func resultStoreSuffix(cluster *v1beta1.FlinkCluster) string {
+	revision, ok := strings.CutPrefix(cluster.Status.Revision.NextRevision, cluster.Name+"-")
+	if cluster.UID == "" || !ok || revision == "" {
+		return ""
+	}
+	return string(cluster.UID) + "/" + revision
+}
+
+func supportsApplicationResultStore(flinkVersion string) bool {
+	appVersion, err := version.NewVersion(flinkVersion)
+	return err == nil && appVersion.GreaterThanOrEqual(minApplicationResultStoreFlinkVersion)
 }
 
 func newJobManagerPodSpec(mainContainer *corev1.Container, flinkCluster *v1beta1.FlinkCluster) *corev1.PodSpec {

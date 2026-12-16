@@ -175,6 +175,13 @@ func (fc *FlinkCluster) GetKubernetesClusterID() string {
 	return fc.Spec.FlinkProperties[haConfigClusterId]
 }
 
+func (fc *FlinkCluster) GetHAStorageDir() string {
+	if !fc.IsHighAvailabilityEnabled() {
+		return ""
+	}
+	return fc.Spec.FlinkProperties[haConfigStorageDir]
+}
+
 func (fc *FlinkCluster) GetHAConfigMapName() string {
 	id := fc.GetKubernetesClusterID()
 	if id == "" {

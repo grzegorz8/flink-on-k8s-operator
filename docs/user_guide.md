@@ -462,6 +462,22 @@ the operator makes sure an update always starts the job of the new revision from
   (`<kubernetes.cluster-id>-cluster-config-map` and `<kubernetes.cluster-id>-<job-id>-config-map`) and logs
   their names. Otherwise the new JobManager would resume the previous job from that metadata.
   A JobManager Deployment that is recreated outside of an update keeps the metadata and recovers its job.
+- Each revision gets its own job result store (and from Flink 2.3, application result store), because Flink does not
+  run a job or application again whose result it already stored:
+
+  ```
+  <high-availability.storageDir>/job-result-store/<high-availability.cluster-id>/<uid>/<hash>-<n>
+  <high-availability.storageDir>/application-result-store/<high-availability.cluster-id>/<uid>/<hash>-<n>
+  ```
+
+  `<uid>` is the UID of the FlinkCluster (`metadata.uid`), which changes when the FlinkCluster is recreated, and `<hash>-<n>` is the
+  revision (e.g. `7ccc84f7b6-1`). Results are kept after Flink cleaned up the job
+  (`job-result-store.delete-on-commit: false`), so that a restarted JobManager never runs a finished job again.
+  Setting `job-result-store.storage-path`, `job-result-store.delete-on-commit` or their `application-result-store.*`
+  counterparts in `flinkProperties` overrides the operator's values. This is discouraged.
+
+The result store directories of earlier revisions are not removed automatically. Each holds a small file per
+finished job.
 
 ### Control Logging Behavior
 
