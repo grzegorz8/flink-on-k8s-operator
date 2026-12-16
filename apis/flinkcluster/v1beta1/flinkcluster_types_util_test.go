@@ -291,3 +291,29 @@ func TestGetKubernetesClusterID(t *testing.T) {
 		})
 	}
 }
+
+func TestGetHAStorageDir(t *testing.T) {
+	tests := []struct {
+		name       string
+		properties map[string]string
+		want       string
+	}{
+		{
+			name:       "returns storageDir when HA enabled",
+			properties: map[string]string{"high-availability.type": "kubernetes", "kubernetes.cluster-id": "my-id", "high-availability.storageDir": "s3://bucket"},
+			want:       "s3://bucket",
+		},
+		{
+			name:       "returns empty when HA disabled",
+			properties: map[string]string{"high-availability.type": "NONE", "high-availability.storageDir": "s3://bucket"},
+			want:       "",
+		},
+	}
+
+	for _, tt := range tests {
+		t.Run(tt.name, func(t *testing.T) {
+			fc := &FlinkCluster{Spec: FlinkClusterSpec{FlinkProperties: tt.properties}}
+			assert.Equal(t, fc.GetHAStorageDir(), tt.want)
+		})
+	}
+}

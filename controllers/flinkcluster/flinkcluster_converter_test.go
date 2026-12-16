@@ -19,6 +19,7 @@ package flinkcluster
 import (
 	"reflect"
 	"strconv"
+	"strings"
 	"testing"
 	"time"
 
@@ -31,6 +32,7 @@ import (
 	networkingv1 "k8s.io/api/networking/v1"
 	"k8s.io/apimachinery/pkg/api/resource"
 	metav1 "k8s.io/apimachinery/pkg/apis/meta/v1"
+	"k8s.io/apimachinery/pkg/types"
 	"k8s.io/apimachinery/pkg/util/intstr"
 	"sigs.k8s.io/yaml"
 )
@@ -2004,4 +2006,159 @@ func TestApplicationModeJarFileArgs(t *testing.T) {
 
 func strPtr(s string) *string {
 	return &s
+}
+
+const resultStoreTestUID = types.UID("0b6f2c1e-5d0a-4c8e-9f3b-2a7d4e6c8b10")
+
+// getResultStoreObservedClusterState returns an HA cluster "fjc" with a JobManager Deployment,
+// with UID resultStoreTestUID and at revision "fjc-85dc8f749-1".
+func getResultStoreObservedClusterState(flinkVersion string) *ObservedClusterState {
+	var observed = getJobManagerDeploymentObservedClusterState()
+	observed.cluster.UID = resultStoreTestUID
+	observed.cluster.Spec.FlinkVersion = flinkVersion
+	observed.cluster.Spec.FlinkProperties = map[string]string{
+		"high-availability.type":       "kubernetes",
+		"kubernetes.cluster-id":        "fjc",
+		"high-availability.cluster-id": "fjc",
+		"high-availability.storageDir": "gs://bucket/ha",
+	}
+	return observed
+}
+
+// getResultStoreArgs returns the result store dynamic properties of the desired JobManager.
+func getResultStoreArgs(t *testing.T, observed *ObservedClusterState) []string {
+	var desired = getDesiredClusterState(observed)
+	var podSpec corev1.PodSpec
+	switch {
+	case desired.JmDeployment != nil:
+		podSpec = desired.JmDeployment.Spec.Template.Spec
+	case desired.Job != nil:
+		podSpec = desired.Job.Spec.Template.Spec
+	default:
+		t.Fatal("no desired JobManager")
+	}
+	var args []string
+	for _, arg := range podSpec.Containers[0].Args {
+		if strings.HasPrefix(arg, "-Djob-result-store.") || strings.HasPrefix(arg, "-Dapplication-result-store.") {
+			args = append(args, arg)
+		}
+	}
+	return args
+}
+
+func TestResultStoreArgs(t *testing.T) {
+	const jrsPath = "-Djob-result-store.storage-path=gs://bucket/ha/job-result-store/fjc/0b6f2c1e-5d0a-4c8e-9f3b-2a7d4e6c8b10/85dc8f749-1"
+	const jrsKeep = "-Djob-result-store.delete-on-commit=false"
+	const arsPath = "-Dapplication-result-store.storage-path=gs://bucket/ha/application-result-store/fjc/0b6f2c1e-5d0a-4c8e-9f3b-2a7d4e6c8b10/85dc8f749-1"
+	const arsKeep = "-Dapplication-result-store.delete-on-commit=false"
+
+	tests := []struct {
+		name   string
+		modify func(cluster *v1beta1.FlinkCluster)
+		want   []string
+	}{
+		{
+			name: "job and application result stores on Flink 2.3.0",
+			want: []string{jrsPath, jrsKeep, arsPath, arsKeep},
+		},
+		{
+			name:   "only job result store before Flink 2.3",
+			modify: func(c *v1beta1.FlinkCluster) { c.Spec.FlinkVersion = "1.19.0" },
+			want:   []string{jrsPath, jrsKeep},
+		},
+		{
+			name:   "none for a JobManager Job",
+			modify: func(c *v1beta1.FlinkCluster) { c.Spec.JobManager.DeploymentType = v1beta1.JobManagerDeploymentTypeJob },
+		},
+		{
+			name:   "none for a revision without a hash and number",
+			modify: func(c *v1beta1.FlinkCluster) { c.Status.Revision.NextRevision = c.Name + "-" },
+		},
+		{
+			name:   "none without high availability",
+			modify: func(c *v1beta1.FlinkCluster) { c.Spec.FlinkProperties["high-availability.type"] = "NONE" },
+		},
+		{
+			name: "user storage paths are respected",
+			modify: func(c *v1beta1.FlinkCluster) {
+				c.Spec.FlinkProperties["job-result-store.storage-path"] = "gs://bucket/jrs"
+				c.Spec.FlinkProperties["application-result-store.storage-path"] = "gs://bucket/ars"
+			},
+			want: []string{jrsKeep, arsKeep},
+		},
+		{
+			name: "user delete-on-commit is respected",
+			modify: func(c *v1beta1.FlinkCluster) {
+				c.Spec.FlinkProperties["job-result-store.delete-on-commit"] = "true"
+				c.Spec.FlinkProperties["application-result-store.delete-on-commit"] = "true"
+			},
+			want: []string{jrsPath, arsPath},
+		},
+		{
+			name: "default high-availability.cluster-id and trailing slash in storageDir",
+			modify: func(c *v1beta1.FlinkCluster) {
+				delete(c.Spec.FlinkProperties, "high-availability.cluster-id")
+				c.Spec.FlinkProperties["high-availability.storageDir"] = "gs://bucket/ha/"
+				c.Spec.FlinkVersion = "1.19.0"
+			},
+			want: []string{
+				"-Djob-result-store.storage-path=gs://bucket/ha/job-result-store/default/0b6f2c1e-5d0a-4c8e-9f3b-2a7d4e6c8b10/85dc8f749-1",
+				jrsKeep,
+			},
+		},
+	}
+
+	for _, tc := range tests {
+		t.Run(tc.name, func(t *testing.T) {
+			observed := getResultStoreObservedClusterState("2.3.0")
+			if tc.modify != nil {
+				tc.modify(observed.cluster)
+			}
+			assert.DeepEqual(t, getResultStoreArgs(t, observed), tc.want)
+		})
+	}
+}
+
+func TestResultStoreArgsStableWithinRevision(t *testing.T) {
+	// A JobManager pod restart or a recreated JobManager Deployment of the same revision must
+	// see the results of the jobs that already ran.
+	var observed = getResultStoreObservedClusterState("2.3.0")
+	var first = getResultStoreArgs(t, observed)
+
+	observed.cluster.Status.Components.Job = &v1beta1.JobStatus{State: v1beta1.JobStatePending, DeployTime: "2026-12-12T10:00:00Z"}
+
+	assert.DeepEqual(t, getResultStoreArgs(t, observed), first)
+}
+
+func TestResultStoreArgsChangeOnRollback(t *testing.T) {
+	// A rollback to an earlier spec reuses its revision hash with the next revision number.
+	var revisions = []string{"fjc-7ccc84f7b6-1", "fjc-5f9c2d81aa-2", "fjc-7ccc84f7b6-3"}
+	var paths []string
+	for _, revision := range revisions {
+		observed := getResultStoreObservedClusterState("1.19.0")
+		observed.cluster.Status.Revision.NextRevision = revision
+		paths = append(paths, getResultStoreArgs(t, observed)[0])
+	}
+
+	assert.DeepEqual(t, paths, []string{
+		"-Djob-result-store.storage-path=gs://bucket/ha/job-result-store/fjc/0b6f2c1e-5d0a-4c8e-9f3b-2a7d4e6c8b10/7ccc84f7b6-1",
+		"-Djob-result-store.storage-path=gs://bucket/ha/job-result-store/fjc/0b6f2c1e-5d0a-4c8e-9f3b-2a7d4e6c8b10/5f9c2d81aa-2",
+		"-Djob-result-store.storage-path=gs://bucket/ha/job-result-store/fjc/0b6f2c1e-5d0a-4c8e-9f3b-2a7d4e6c8b10/7ccc84f7b6-3",
+	})
+}
+
+func TestResultStoreArgsChangeOnRecreation(t *testing.T) {
+	// A recreated FlinkCluster with the same spec starts at the same revision and gets the
+	// same job ID, so only its UID keeps the results of the previous one apart.
+	var first = getResultStoreObservedClusterState("1.19.0")
+	var recreated = getResultStoreObservedClusterState("1.19.0")
+	recreated.cluster.UID = "6a1d9e3f-2b4c-4f7a-8e5d-1c3b5a7d9f20"
+
+	firstJobID, _ := GenJobId(first.cluster)
+	recreatedJobID, _ := GenJobId(recreated.cluster)
+	assert.Equal(t, firstJobID, recreatedJobID)
+	assert.Equal(t, getResultStoreArgs(t, first)[0],
+		"-Djob-result-store.storage-path=gs://bucket/ha/job-result-store/fjc/0b6f2c1e-5d0a-4c8e-9f3b-2a7d4e6c8b10/85dc8f749-1")
+	assert.Equal(t, getResultStoreArgs(t, recreated)[0],
+		"-Djob-result-store.storage-path=gs://bucket/ha/job-result-store/fjc/6a1d9e3f-2b4c-4f7a-8e5d-1c3b5a7d9f20/85dc8f749-1")
 }

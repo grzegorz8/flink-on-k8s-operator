@@ -1411,6 +1411,7 @@ const (
 // stopped for an update to revision "cluster-next-2".
 func newHATestCluster(jobStatus *v1beta1.JobStatus, revision v1beta1.RevisionStatus) *v1beta1.FlinkCluster {
 	var cluster = newJobManagerDeploymentReconcilerTestCluster(jobStatus, revision)
+	cluster.UID = "0b6f2c1e-5d0a-4c8e-9f3b-2a7d4e6c8b10"
 	cluster.Spec.FlinkProperties = map[string]string{
 		"high-availability.type":       "kubernetes",
 		"kubernetes.cluster-id":        haTestClusterID,
@@ -1460,7 +1461,8 @@ func newHAReconcilerTest(
 		WithObjects(objects...).
 		WithInterceptorFuncs(funcs).
 		Build()
-	var desired = newJobManagerDeploymentForRevision(getNextRevisionName(&cluster.Status.Revision), "standalone-job")
+	var desired = newJobManagerDeploymentForRevision(getNextRevisionName(&cluster.Status.Revision),
+		append([]string{"standalone-job"}, resultStoreArgs(cluster)...)...)
 	return &ClusterReconciler{
 		k8sClient: fakeClient,
 		recorder:  record.NewFakeRecorder(10),
@@ -1623,6 +1625,7 @@ func TestReconcileJobCleansHAConfigMapsOnEveryUpdateOfRollback(t *testing.T) {
 		{CurrentRevision: "cluster-7ccc84f7b6-1", NextRevision: "cluster-5f9c2d81aa-2"},
 		{CurrentRevision: "cluster-5f9c2d81aa-2", NextRevision: "cluster-7ccc84f7b6-3"},
 	}
+	var paths []string
 	for _, revision := range revisions {
 		var cluster = newHATestCluster(
 			&v1beta1.JobStatus{ID: haTestJobID, State: v1beta1.JobStateUpdating, FinalSavepoint: true}, revision)
@@ -1637,8 +1640,20 @@ func TestReconcileJobCleansHAConfigMapsOnEveryUpdateOfRollback(t *testing.T) {
 		// then: the HA ConfigMaps of the previous JobManager are deleted before the new one is created
 		assert.Assert(t, !configMapExists(t, fakeClient, "cluster-ha-cluster-config-map"))
 		assert.Assert(t, !configMapExists(t, fakeClient, "cluster-ha-"+haTestJobID+"-config-map"))
-		assert.NilError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(reconciler.desired.JmDeployment), &appsv1.Deployment{}))
+		var created appsv1.Deployment
+		assert.NilError(t, fakeClient.Get(ctx, client.ObjectKeyFromObject(reconciler.desired.JmDeployment), &created))
+		for _, arg := range created.Spec.Template.Spec.Containers[0].Args {
+			if strings.HasPrefix(arg, "-Djob-result-store.storage-path=") {
+				paths = append(paths, arg)
+			}
+		}
 	}
+
+	// then: each JobManager of the rollback uses its own result store
+	assert.DeepEqual(t, paths, []string{
+		"-Djob-result-store.storage-path=gs://bucket/ha/job-result-store/default/0b6f2c1e-5d0a-4c8e-9f3b-2a7d4e6c8b10/5f9c2d81aa-2",
+		"-Djob-result-store.storage-path=gs://bucket/ha/job-result-store/default/0b6f2c1e-5d0a-4c8e-9f3b-2a7d4e6c8b10/7ccc84f7b6-3",
+	})
 }
 
 func TestShouldDeleteHighAvailabilityConfigMaps(t *testing.T) {
